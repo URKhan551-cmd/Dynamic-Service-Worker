@@ -80,3 +80,6 @@ Hide explanationPOST commonly represents a state-changing operation. Replaying o
 Why use network-first for navigation?
 Hide explanationHTML navigation should generally be fresh when connectivity exists. If the network fails, the cached page or application shell provides an offline fallback.
 
+
+Is our cache eviction algorithm LRU?
+Hide explanationNo. It is FIFO: it deletes the oldest entries in cache order. LRU requires tracking which entry was accessed most recently.
