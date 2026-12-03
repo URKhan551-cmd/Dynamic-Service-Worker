@@ -67,3 +67,7 @@ cache = manage cache storage operation
 
 Why do we use event.waitUntil() during installation?
 Hide explanationIt tells the browser to keep the install event alive until the precaching promise settles. If precaching fails, installation can fail rather than activating an incomplete worker.
+
+
+Why do we clone the network response before cache.put()?
+Hide explanationResponse bodies are streams. Cloning provides separate branches so Cache Storage can consume one while the browser receives the other.
