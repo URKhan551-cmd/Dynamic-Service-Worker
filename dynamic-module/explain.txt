@@ -71,3 +71,8 @@ Hide explanationIt tells the browser to keep the install event alive until the p
 
 Why do we clone the network response before cache.put()?
 Hide explanationResponse bodies are streams. Cloning provides separate branches so Cache Storage can consume one while the browser receives the other.
+
+
+Why do we exclude POST requests from caching?
+Hide explanationPOST commonly represents a state-changing operation. Replaying or serving a cached response for it can violate application semantics and create security risks.
+
