@@ -76,3 +76,7 @@ Hide explanationResponse bodies are streams. Cloning provides separate branches 
 Why do we exclude POST requests from caching?
 Hide explanationPOST commonly represents a state-changing operation. Replaying or serving a cached response for it can violate application semantics and create security risks.
 
+
+Why use network-first for navigation?
+Hide explanationHTML navigation should generally be fresh when connectivity exists. If the network fails, the cached page or application shell provides an offline fallback.
+
