@@ -64,3 +64,6 @@ router.js = decide which req handler should run.
 strategies.js = implement network/cache strategies.
 cache = manage cache storage operation
 
+
+Why do we use event.waitUntil() during installation?
+Hide explanationIt tells the browser to keep the install event alive until the precaching promise settles. If precaching fails, installation can fail rather than activating an incomplete worker.
