@@ -35,6 +35,8 @@ export function onInstall(event) {
     })()
   );
 }
+// GET ./index.html -> Receive HTTP res  -> store req + res in cache storage.
+// event.waitUntil() is still alive until the entire async operation settles; if one resource fails to download addAll() rejects. installation fails
 
 export function onActivate(event) {
   console.log("[SW] Activate started");
@@ -68,3 +70,5 @@ export function onActivate(event) {
     })()
   );
 }
+
+// Important: Our onActivate() does not call clients.claim() yet. That is a separate lifecycle decision, and we'll cover it when we study service worker updates and client control.

@@ -1,0 +1,85 @@
+UNDERSTANDING THE CACHE API
+the browser exposes an API CacheStorage.
+its global interface is (caches).
+
+think of it as a collection of named caches. / each cache store request-response pairs.
+dynamic-sw-lab-v0
+    |
+    ^
+dynamic-sw-lab-v1  = current cache
+
+Methods.
+caches.open()  ===  open or create a cache.
+cache.add(request) === fetch a resource and store its response.
+cache.addAll(requests) === fetch and store multiple resources.
+cache.match(req) === Search for a matching response.
+cache.keys()  === return all caches names.
+cache.delete(name) ===  delete a named cache.
+
+Cache Storage is not the same as like browser's HTTP cache.
+
+cache storage is explicitly controled by application code.  we decide what to store, retrieve, update, and delete.
+
+IMPLEMENTATION create cache configuration in  ./sw/config.js  ****
+
+
+
+Phase 4  how a Service Worker intercepts network requests....
+
+browser request interception mechanism : where the service worker starts behaving like a programmable network layer. btw app and network.
+
+IMAGiNE : app requests a js file --> browser network stack -->> HTTP req -->> web server -->> application receive resource
+- check the cache storage before move to server.
+- return an offline page if network is unavailable.
+- return a cache image immediatly while fetching updated image.
+- retry failed network requests.
+- apply different strategies to API req and static assets.
+
+service worker csn listen for req made by pages its controls.
+
+self.addEventistener("fetch", (event) => {
+  console.log("req intercepted:", event.request.url);
+
+Event.request :  the browser provides a object represent the original reqq.
+self.addEventListener("fetch", (event) => {
+const request = event.request;
+console.log(request.url);
+console.log(request.method);
+console.log(request.headers);
+console.log(request.mode);
+})
+})
+
+event.request is a complete description what browser wants.
+we can inpect the properties of req object then make routing decisions;
+
+** most important method  event.respondWith();  without this browser get ftech req and give back res without knowwng service worker
+** service worker observe the req but did not get the res back as normal browser req handling continue.
+** why does it accept a promise = network & cache operations are async.
+** caches.match()   return a promise.
+the browser wait for the supplied res promise.
+
+
+router.js = decide which req handler should run.
+strategies.js = implement network/cache strategies.
+cache = manage cache storage operation
+
+
+Why do we use event.waitUntil() during installation?
+Hide explanationIt tells the browser to keep the install event alive until the precaching promise settles. If precaching fails, installation can fail rather than activating an incomplete worker.
+
+
+Why do we clone the network response before cache.put()?
+Hide explanationResponse bodies are streams. Cloning provides separate branches so Cache Storage can consume one while the browser receives the other.
+
+
+Why do we exclude POST requests from caching?
+Hide explanationPOST commonly represents a state-changing operation. Replaying or serving a cached response for it can violate application semantics and create security risks.
+
+
+Why use network-first for navigation?
+Hide explanationHTML navigation should generally be fresh when connectivity exists. If the network fails, the cached page or application shell provides an offline fallback.
+
+
+Is our cache eviction algorithm LRU?
+Hide explanationNo. It is FIFO: it deletes the oldest entries in cache order. LRU requires tracking which entry was accessed most recently.
