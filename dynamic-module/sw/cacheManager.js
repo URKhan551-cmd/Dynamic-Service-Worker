@@ -1,391 +1,262 @@
-// We need to maintain that information ourselves if we want reliable expiration based on when our application cached a resource.
-// 4. Why metadata is a separate concern
-// Suppose we store this image:
-// /images/product-1.webp
-
-// We need to know when it entered the cache.
-
-// We could try to infer that from the HTTP Date header, but that header describes the response's HTTP date, not necessarily the time our service worker stored it.
-
-// For expiration, we need our own timestamp.
-
-// Conceptually, our metadata looks like:
-// {
-//   url: 'https://example.com/images/product-1.webp',
-//   cachedAt: 1794570000000
-// }
-
-
-// The timestamp is Unix time in milliseconds.
-
-// When we later inspect the entry:
-// const age = Date.now() - cachedAt;
-
-
-// If the age exceeds our maximum allowed age, the resource is expired.
-
-// This distinction is important:
-// - Date.now() tells us the current time.
-// - cachedAt tells us when our application stored the entry.
-// - maxAgeSeconds defines how old an entry may become.
-// The expiration condition is:
-// \[
-// \text{ageSeconds} =
-// \frac{\text{Date.now()}-\text{cachedAt}}{1000}
-// \]
-
-// An entry is expired when:
-// \[
-// \text{ageSeconds} > \text{maxAgeSeconds}
-// \]
-
-// 5. Build a cache manager
-// We should not put all cache-management operations inside cacheFirst.js or networkFirst.js.
-
-// Those modules implement retrieval policies. A cache manager should handle storage operations and retention.
-
-// ,
-// } = RUNTIME_CACHE_LIMITS;
-
+// ============================================================================
+// cacheManager.js - storage + retention for the RUNTIME cache.
+//
+// Strategies (cacheFirst / networkFirst) decide WHEN to read the cache.
+// This module decides HOW entries are stored, validated, expired and evicted.
+//
+// One logical record = two physical entries in two caches:
+//
+//   runTimeCache          URL            -> the real Response
+//   runTimeMetaDataCache  /__sw_metadata__?url=URL -> { "cachedAt": <ms epoch> }
+//
+// Why metadata? We need OUR OWN "when did we store this" timestamp for expiry.
+// The HTTP `Date` header describes the server's response, not our storage time.
+//
+// Invariants this module protects:
+//   1. A servable entry always has valid metadata (otherwise it is untrusted).
+//   2. Deleting an entry deletes its metadata too.
+//   3. The cache never grows beyond maxEntries.
+//   4. Concurrent operations never interleave (see operationQueue.js).
+// ============================================================================
 
 import {
-  RUNTIME_CACHE,
-  RUNTIME_METADATA_CACHE,
-  RUNTIME_CACHE_LIMITS,
-} from '../config.js';
+  runTimeCache,
+  runTimeMetaDataCache,
+  runTimeCacheLimits,
+} from "./config.js";
 
-import { runExclusive } from '../utils/operationQueue.js';
+import { runExclusive } from "./operationQueue.js";
 
-const {
-  maxEntries,
-  maxAgeSeconds,
-} = RUNTIME_CACHE_LIMITS;
+const { maxEntries, maxAgeSeconds } = runTimeCacheLimits;
 
-// Create a separate metadata key for each resource URL.
-// Creates a synthetic Request that acts as a key in the metadata cache.
-// You need a deterministic 1-to-1 mapping from resource URL -> metadata entry. You can't use the original request directly as key in the metadata cache because you'd collide with the real cache. So you create a fake URL like https://yourapp.com/**sw_metadata**?url=https://yourapp.com/api/user
-// This turns any resource URL into a unique metadata key. Using Request object as key is required by Cache API - cache.match() expects a Request.
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Deterministic 1-to-1 mapping: resource URL -> metadata key.
+// It must be a Request because Cache.match()/put() take Request-like keys, and
+// it must be a DIFFERENT URL from the resource so it never collides with the
+// real entry. Example key:  https://app/__sw_metadata__?url=https://app/a.png
 function createMetadataKey(request) {
-  const metadataURL = new URL(
-    '/__sw_metadata__',
-    self.location.origin
-  );
-
-  metadataURL.searchParams.set('url', request.url);
-
+  const metadataURL = new URL("/__sw_metadata__", self.location.origin);
+  metadataURL.searchParams.set("url", request.url);
   return new Request(metadataURL.href);
 }
 
-// Internal function: must only be called while holding the queue.
-// This is the core read logic. The Unsafe suffix means: not thread-safe, must be called inside runExclusive.
-// caches.open both caches
-// runtimeCache.match(request) - try to find response
-// If not found -> undefined (cache miss)
-// metadataCache.match(metadataKey) - find its timestamp
-// If response exists but metadata doesn't: Delete the response. This is self-healing. A response without metadata cannot be trusted - you don't know its age. Could be from an old version of code or a partial write.
-// Parse metadata JSON, get cachedAt
-// Validate cachedAt:
-// !Number.isFinite or <=0 or > now -> invalid. Future timestamp means clock skew or corrupted data. Treat as invalid, delete both.
-// Calculate ageSeconds = (now - cachedAt)/1000
-// If ageSeconds > maxAgeSeconds -> expired, delete both, return undefined
-// Else return cachedResponse
+/**
+ * Can this response be stored by the Cache API at all?
+ * - non-OK responses (404/500) must not replace a good cached copy
+ * - 206 Partial Content (e.g. video range requests): cache.put() throws
+ * - `Vary: *` can never match a future request: cache.put() throws
+ */
+export function isCacheableResponse(response) {
+  if (!response || !response.ok) return false;
+  if (response.status === 206) return false;
+  if (response.headers.get("Vary") === "*") return false;
+  return true;
+}
+
+// Delete a response AND its metadata (invariant 2).
+function deleteEntry(runtimeCache, metadataCache, request, metadataKey) {
+  return Promise.all([
+    runtimeCache.delete(request),
+    metadataCache.delete(metadataKey),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// READ  -  getRuntimeResponse()
+// ---------------------------------------------------------------------------
+
+// "Unsafe" = must only run while holding the queue (see runExclusive below).
+//
+// Flow: match response -> match metadata -> validate -> check age -> return.
+// Anything suspicious is deleted ("self-healing") and treated as a cache miss.
 async function getRuntimeResponseUnsafe(request) {
-  const runtimeCache = await caches.open(RUNTIME_CACHE);
-  const metadataCache = await caches.open(RUNTIME_METADATA_CACHE);
+  const runtimeCache = await caches.open(runTimeCache);
+  const metadataCache = await caches.open(runTimeMetaDataCache);
 
   const cachedResponse = await runtimeCache.match(request);
-
   if (!cachedResponse) {
-    return undefined;
+    return undefined; // plain miss
   }
 
   const metadataKey = createMetadataKey(request);
   const metadataResponse = await metadataCache.match(metadataKey);
 
-  // A response without metadata cannot be trusted.
+  // A response with no metadata has an unknown age, so it can't be trusted
+  // (could come from old code or a half-finished write).
   if (!metadataResponse) {
     await runtimeCache.delete(request);
-
-    console.warn(
-      '[Cache Manager] Removed response without metadata:',
-      request.url
-    );
-
+    console.warn("[Cache Manager] Removed response without metadata:", request.url);
     return undefined;
   }
 
-  let metadata;
-
+  let metadata = null;
   try {
     metadata = await metadataResponse.json();
-  } catch (error) {
-    metadata = null;
+  } catch {
+    // corrupt JSON -> handled by validation below
   }
 
   const cachedAt = metadata?.cachedAt;
   const now = Date.now();
 
-  // Invalid metadata is treated as an invalid cache entry.
-  if (
-    !Number.isFinite(cachedAt) ||
-    cachedAt <= 0 ||
-    cachedAt > now
-  ) {
-    await Promise.all([
-      runtimeCache.delete(request),
-      metadataCache.delete(metadataKey),
-    ]);
-
-    console.warn(
-      '[Cache Manager] Removed entry with invalid metadata:',
-      request.url
-    );
-
+  // Not a finite positive number, or in the FUTURE (clock change/corruption).
+  if (!Number.isFinite(cachedAt) || cachedAt <= 0 || cachedAt > now) {
+    await deleteEntry(runtimeCache, metadataCache, request, metadataKey);
+    console.warn("[Cache Manager] Removed entry with invalid metadata:", request.url);
     return undefined;
   }
 
   const ageSeconds = (now - cachedAt) / 1000;
 
   if (ageSeconds > maxAgeSeconds) {
-    await Promise.all([
-      runtimeCache.delete(request),
-      metadataCache.delete(metadataKey),
-    ]);
-
-    console.log(
-      '[Cache Manager] Expired:',
-      request.url
-    );
-
+    await deleteEntry(runtimeCache, metadataCache, request, metadataKey);
+    console.log("[Cache Manager] Expired:", request.url);
     return undefined;
   }
 
   return cachedResponse;
 }
 
-// Public read operation.
-// It is queued because an expiration check can delete cache entries.
-// Why queued? Because inside getRuntimeResponseUnsafe you delete entries if they're expired or invalid. Delete is a write. If two fetch handlers call this at same time without a queue, you get:
-// Thread A reads -> sees expired -> starts delete
-// Thread B reads -> still sees old entry before A finishes delete -> returns stale data
-// runExclusive makes the whole read-check-delete atomic.
+// Public read. It goes through the queue because a read can DELETE (expiry),
+// and a read-then-delete racing a write could remove a freshly refreshed entry.
 export function getRuntimeResponse(request) {
-  return runExclusive(() => {
-    return getRuntimeResponseUnsafe(request);
-  });
+  return runExclusive(() => getRuntimeResponseUnsafe(request));
 }
 
-// Internal function: must only be called while holding the queue.
-// FIFO eviction to prevent unbounded growth.
-// Get all keys: runtimeCache.keys() - all requests in cache
-// If length <= maxEntries -> do nothing
-// For each request, fetch its metadata to get cachedAt. If metadata is broken, set cachedAt = 0 so it gets evicted first - oldest/broken first.
-// Sort entries by cachedAt ascending - oldest first
-// Calculate excessCount = entries.length - maxEntries
-// Take slice(0, excessCount) - the oldest N
-// Delete both response and metadata for each, using Promise.
-// Promise.allSettled not all: If one delete fails (QuotaExceeded, etc.), you don't want to abort all evictions. You log failures and continue.
-// Sorting by cachedAt gives FIFO, not LRU. This is simpler and cheaper than LRU which would require updating metadata on every read. FIFO is fine for runtime cache.
-// Setting broken metadata to 0 is a smart trick - ensures corrupted entries are the first to be purged.
+// ---------------------------------------------------------------------------
+// EVICTION  -  enforceRuntimeCacheLimit()
+// ---------------------------------------------------------------------------
+
+// Must only run while holding the queue.
+//
+// Policy: FIFO by `cachedAt` (oldest stored first). NOT LRU - true LRU would
+// need a metadata write on every read. Broken/missing metadata counts as
+// cachedAt = 0, so corrupted entries are evicted first.
 async function enforceRuntimeCacheLimitUnsafe() {
-  const runtimeCache = await caches.open(RUNTIME_CACHE);
-  const metadataCache = await caches.open(RUNTIME_METADATA_CACHE);
+  const runtimeCache = await caches.open(runTimeCache);
+  const metadataCache = await caches.open(runTimeMetaDataCache);
 
   const requests = await runtimeCache.keys();
-
   if (requests.length <= maxEntries) {
     return;
   }
 
   const entries = [];
-
   for (const request of requests) {
     const metadataKey = createMetadataKey(request);
     const metadataResponse = await metadataCache.match(metadataKey);
 
     let cachedAt = 0;
-
     if (metadataResponse) {
       try {
         const metadata = await metadataResponse.json();
-
         if (Number.isFinite(metadata?.cachedAt)) {
           cachedAt = metadata.cachedAt;
         }
-      } catch (error) {
-        console.warn(
-          '[Cache Manager] Invalid metadata during eviction:',
-          request.url
-        );
+      } catch {
+        console.warn("[Cache Manager] Invalid metadata during eviction:", request.url);
       }
     }
-
-    entries.push({
-      request,
-      metadataKey,
-      cachedAt,
-    });
+    entries.push({ request, metadataKey, cachedAt });
   }
 
-  // Oldest insertion time first: FIFO-style eviction.
-  entries.sort((a, b) => a.cachedAt - b.cachedAt);
+  entries.sort((a, b) => a.cachedAt - b.cachedAt); // oldest first
 
-  const excessCount = entries.length - maxEntries;
-  const entriesToDelete = entries.slice(0, excessCount);
+  const entriesToDelete = entries.slice(0, entries.length - maxEntries);
 
-  const deletionResults = await Promise.allSettled(
-    entriesToDelete.map(async ({ request, metadataKey }) => {
-      await Promise.all([
-        runtimeCache.delete(request),
-        metadataCache.delete(metadataKey),
-      ]);
-    })
+  // allSettled (not all): one failed delete must not abort the other evictions.
+  const results = await Promise.allSettled(
+    entriesToDelete.map(({ request, metadataKey }) =>
+      deleteEntry(runtimeCache, metadataCache, request, metadataKey)
+    )
   );
 
-  const failures = deletionResults.filter(
-    (result) => result.status === 'rejected'
-  );
-
+  const failures = results.filter((r) => r.status === "rejected");
   if (failures.length > 0) {
-    console.error(
-      '[Cache Manager] Some eviction operations failed:',
-      failures
-    );
+    console.error("[Cache Manager] Some eviction operations failed:", failures);
   }
 
-  console.log(
-    `[Cache Manager] Evicted ${entriesToDelete.length} entries.`
-  );
+  console.log(`[Cache Manager] Evicted ${entriesToDelete.length} entries.`);
 }
 
-// Public version for standalone use.
-// Do not call this public wrapper from inside another queued operation.
-// Public safe wrapper for the eviction. Again, needs to be exclusive because it reads keys() and deletes. Without a lock, you could have:
-// Thread A gets keys -> length 101
-// Thread B adds entry -> length 102
-// Thread A evicts 1 entry based on stale count
-
-// Queue prevents that.
-// Also note the comment: Do not call this public wrapper from inside another queued operation. Because runExclusive inside runExclusive would deadlock.
+// Public wrapper for standalone use. Do NOT call it from inside another
+// runExclusive() block (deadlock) - putRuntimeResponse calls the Unsafe one.
 export function enforceRuntimeCacheLimit() {
-  return runExclusive(() => {
-    return enforceRuntimeCacheLimitUnsafe();
-  });
+  return runExclusive(() => enforceRuntimeCacheLimitUnsafe());
 }
 
-// Public write operation.
-// Response, metadata, rollback and eviction share one critical section.
-// Open both caches
-// Save previous state: previousResponse and previousMetadata. This is for rollback.
-// Try to write:
-// runtimeCache.put(request, response.clone()) - you MUST clone because a Response body can only be read once. If you don't clone, the caller can't use it.
-// metadataCache.put(metadataKey, new Response(JSON.stringify({cachedAt: Date.now()}))) - fresh timestamp
-// If write fails (QuotaExceeded, storage full, etc.):
-// Try to rollback to previous state
-// If there was a previous response, put it back, else delete
-// Same for metadata
-// Use allSettled for rollback - even rollback can fail, log it but don't hide original error
-// throw writeError - preserve original error so caller knows it failed
-// If write succeeds:
-// Call enforceRuntimeCacheLimitUnsafe() directly, NOT the public wrapper (to avoid deadlock). This is inside same queue, so eviction happens atomically with the put.
+// ---------------------------------------------------------------------------
+// WRITE  -  putRuntimeResponse()
+// ---------------------------------------------------------------------------
+
+// Response + metadata + eviction form ONE critical section, with rollback:
+//   1. remember the previous state
+//   2. put response, put metadata
+//   3. if either write throws (quota, etc.) -> restore previous state, rethrow
+//   4. otherwise enforce the size limit inside the same critical section
+//
+// We clone the response because a body can be read once: the cache consumes
+// the clone, the caller keeps the original to give to the browser.
 export function putRuntimeResponse(request, response) {
   return runExclusive(async () => {
-    const runtimeCache = await caches.open(RUNTIME_CACHE);
-    const metadataCache = await caches.open(RUNTIME_METADATA_CACHE);
+    const runtimeCache = await caches.open(runTimeCache);
+    const metadataCache = await caches.open(runTimeMetaDataCache);
 
     const metadataKey = createMetadataKey(request);
 
-    // Preserve existing entries in case an overwrite partially fails.
+    // Snapshot for rollback.
     const previousResponse = await runtimeCache.match(request);
     const previousMetadata = await metadataCache.match(metadataKey);
 
     try {
-      await runtimeCache.put(
-        request,
-        response.clone()
-      );
+      await runtimeCache.put(request, response.clone());
 
       await metadataCache.put(
         metadataKey,
-        new Response(
-          JSON.stringify({
-            cachedAt: Date.now(),
-          }),
-          {
-            headers: {
-              'Content-Type': 'application/json',
-            },
-          }
-        )
+        new Response(JSON.stringify({ cachedAt: Date.now() }), {
+          headers: { "Content-Type": "application/json" },
+        })
       );
     } catch (writeError) {
-      console.error(
-        '[Cache Manager] Write failed. Attempting rollback:',
-        writeError
-      );
+      console.error("[Cache Manager] Write failed. Attempting rollback:", writeError);
 
-      // Restore the previous state as far as possible.
       const rollbackResults = await Promise.allSettled([
         previousResponse
           ? runtimeCache.put(request, previousResponse.clone())
           : runtimeCache.delete(request),
-
         previousMetadata
           ? metadataCache.put(metadataKey, previousMetadata.clone())
           : metadataCache.delete(metadataKey),
       ]);
 
-      const rollbackFailures = rollbackResults.filter(
-        (result) => result.status === 'rejected'
-      );
-
+      const rollbackFailures = rollbackResults.filter((r) => r.status === "rejected");
       if (rollbackFailures.length > 0) {
-        console.error(
-          '[Cache Manager] Rollback was incomplete:',
-          rollbackFailures
-        );
+        console.error("[Cache Manager] Rollback was incomplete:", rollbackFailures);
       }
 
-      // Preserve the original write error.
-      throw writeError;
+      throw writeError; // keep the ORIGINAL error for the caller
     }
 
-    // Call the internal function, not its queued public wrapper.
     await enforceRuntimeCacheLimitUnsafe();
   });
 }
 
-// getRuntimeResponse() => retrieve a runtime entry only if it is still fresh
-// putRuntimeResponse() =>  store a response and its timestamp
-// enforceRunTimeCacheLimit() =>  Remove oldest entries when the cache exceds its limit.
-
-// A. Why use a synthetic metadata key?
-// We need a way to associate metadata with a particular cached request.
-// We create a synthetic Request URL using the original URL as a query parameter:
-// /__sw_metadata__?url=...
-// The metadata is stored as a separate Response in a separate cache.
-// This avoids modifying the actual network response.
-
-// B. Why remove entries with missing metadata?
-// Our policy says that an entry must have a verifiable timestamp to be served.
-// If metadata is missing, we cannot establish its age. Removing it is a conservative choice.
-
-// C. Why sort by cachedAt?
-
-// We need a deterministic way to decide which entries to remove.
-// The oldest timestamp comes first, so when the cache exceeds its limit, we remove the oldest stored entries.
-// This is FIFO-style eviction: first in, first out.
-// It is not true LRU (Least Recently Used). We'll examine that distinction shortly.
-
-
-This is a mini database transaction pattern.
-
-Atomicity: Put response + put metadata + eviction all happen in one queue. You never have a window where response exists without metadata.
-Rollback: Most SW caches just do cache.put() and if it fails halfway, you end up with half-written state. Here they restore the previous good state.
-Clone on read/write: response.clone() is mandatory in Cache API. Original response stream would be consumed otherwise.
-Direct call to unsafe eviction: Shows deep understanding of the queue. Calling the public version would enqueue a second task inside the first task -> deadlock.
-
-Code
-read:  match -> check metadata -> validate age -> return or self-clean
-write: save old -> put new + put metadata -> evict -> or rollback on failure
-all operations: runExclusive queue to prevent race
+// Convenience used by the strategies: store a response if (and only if) it is
+// cacheable, and NEVER let a cache failure escape - a good network response
+// must still reach the page even if storage is full or unavailable.
+// Returns true when the entry was stored.
+export async function storeRuntimeResponseSafely(request, response) {
+  if (!isCacheableResponse(response)) {
+    return false;
+  }
+  try {
+    await putRuntimeResponse(request, response);
+    return true;
+  } catch (cacheError) {
+    console.warn("[Cache Manager] Could not update runtime cache:", request.url, cacheError);
+    return false;
+  }
+}

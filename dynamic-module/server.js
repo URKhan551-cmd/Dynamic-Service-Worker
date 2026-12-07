@@ -65,7 +65,7 @@ if(isOutsideRoot){
             console.warn(`[404] ${req.url}`);
 
             res.writeHead(404);
-            return res,end('File Not Found')
+            return res.end('File Not Found')
         }
         
         console.error('[Server ERROR]', error);

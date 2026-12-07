@@ -103,3 +103,146 @@ src / serviceWorker  /
                               request.js
                               |
                               response.js
+
+
+HTTP cache
+Managed by the browser's HTTP networking layer
+
+Uses HTTP headers and validation rules to reuse or revalidate responses.
+
+The browser manages freshness and validation according to HTTP semantics.
+
+
+
+These are separate layers.
+
+A Service Worker can explicitly retrieve a response from Cache Storage without asking the HTTP cache to validate it. Conversely, when it calls fetch(), the browser's HTTP networking layer may use its HTTP cache according to the request's cache mode and the response's HTTP directives.
+
+Important: Cache Storage does not automatically enforce Cache-Control: max-age or no-store for you. Your Service Worker must decide how to respect those directives when managing its own cache.
+
+This distinction will influence our architecture.
+
+GET /images/profile.webp HTTP/1.1
+Host: example.com
+Accept: image/webp,image/*
+
+
+The server returns:
+HTTP/1.1 200 OK
+Content-Type: image/webp
+Cache-Control: public, max-age=3600    the key concept here is freshness.
+ETag: "profile-v1"
+Last-Modified: Tue, 01 Dec 2026 10:00:00 GMT
+
+
+The response contains more than the image bytes.
+
+Cache-Control	Defines caching directives and freshness lifetime
+ETag	Identifies a particular representation version
+Last-Modified	Indicates when the representation was last modified
+Date	Indicates when the response was generated
+Expires	Provides an HTTP-date after which the response is stale
+
+
+Let's understand the most important ones individually.
+HTTP provides a richer policy.
+Important Cache-Control directives
+Directive	Meaning
+max-age=3600	Freshness lifetime of 3,600 seconds
+no-cache	May be stored, but must be successfully validated before reuse
+no-store	Do not store the response in an HTTP cache
+private	Intended for private caches, not shared caches
+public	Explicitly allows shared-cache storage, subject to other rules
+must-revalidate	Once stale, the response must be validated before reuse
+s-maxage=3600	Freshness lifetime for shared caches; overrides max-age there
+
+
+Two directives are particularly easy to confuse:
+
+no-cache does not mean "do not store."
+
+It means a stored response must be validated before it is reused.
+
+no-store means do not store.
+
+For our Service Worker, we should treat no-store as a reason not to put the response into our custom runtime cache either.
+
+Also, private does not mean a Service Worker is automatically forbidden from storing the response. A Service Worker is a client-side application component, not a shared intermediary cache. However, caching user-specific data creates privacy and account-isolation risks, so our initial runtime cache will avoid authenticated or personalized resources.
+
+//
+ETAG::
+
+Think of the ETag as a version identifier for a particular representation.
+
+Later, the browser has a cached copy and wants to know whether the server's representation has changed.
+
+It can send:
+GET /images/profile.webp HTTP/1.1
+If-None-Match: "profile-v1"
+
+The server compares the supplied validator with its current representation.
+
+If it has not changed, the server can respond:
+HTTP/1.1 304 Not Modified
+ETag: "profile-v1"
+Cache-Control: public, max-age=3600
+
+(304 Not Modified)
+
+The server is effectively saying:
+The representation you already have is still valid. You don't need another copy of the body.
+
+The response normally has no representation body.
+If the representation has changed, the server returns a new representation:
+HTTP/1.1 200 OK
+ETag: "profile-v2"
+Content-Type: image/webp
+The important engineering insight:
+An ETag is a validator, not a timestamp.
+It does not tell you when the resource expires. It helps you determine whether a stored representation is still current.
+
+Strong and weak ETAG:
+ETag: W/"profile-v1"  -->> mean weak etag.  indicate semantic equivalence, not necessarily identical bytes.
+ETag: S/"profile-v1" -->> means bbyte-for-byte equivalent representation.
+
+
+//
+What actually happens during revalidation?
+Let's walk through a complete example.
+
+Assume our Service Worker has stored:
+URL: /images/profile.webp
+Body: image bytes
+ETag: "profile-v1"
+Cached at: 10:00
+
+At 10:30, our application requests the same image.
+
+Suppose the HTTP freshness lifetime has expired.
+
+The Service Worker has a cached response, but it should not necessarily return it immediately.
+
+Instead:
+Revalidation lifecycle
+1. Find the cached response
+   Retrieve the stored image and its ETag.
+2. Construct a conditional request
+   Add If-None-Match: "profile-v1".
+3. Send the request to the server
+   The server compares the validator.
+4. Receive the result
+   304 means reuse the existing body. 200 means replace it with the new representation.
+5. Update the cached state
+   Store the refreshed representation and applicable metadata.
+
+The important optimization is that when the server returns 304, it doesn't need to transfer the image body again.
+
+Because the 304 response does not contain the representation body we need.
+
+We need to retain the original cached body and update the relevant metadata.
+
+This leads to a fundamental distinction:
+- 200: new representation; replace the cached body.
+- 304: existing representation remains valid; retain the cached body and refresh applicable metadata.
+Also, a browser's normal HTTP cache may perform revalidation automatically when using fetch(). We should avoid implementing our own conditional requests until we have explicitly controlled which cache layer is responsible for validation.
+

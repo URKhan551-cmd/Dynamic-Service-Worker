@@ -1,54 +1,74 @@
-import {staticCache, appShellFiles, cachePrefix, runTimeCache, runTimeMetaDataCache } from "./config.js";
+// ============================================================================
+// lifecycle.js - install + activate handlers.
+//
+//   install  : download + store the app shell (all-or-nothing)
+//   activate : delete caches from older versions, then take control of pages
+// ============================================================================
 
-export function onInstall(event){
-    console.log("Service worker install event started");
+import {
+  staticCache,
+  appShellFiles,
+  cachePrefix,
+  runTimeCache,
+  runTimeMetaDataCache,
+} from "./config.js";
 
-    event.waitUntil( (async () => {
-        // 1 open or create static cache.
-        const cache  = await caches.open(staticCache);  // browser opened the cache named (dynamic-sw-lab-v1)
-                    // if it doesnot exist browser will create. it it exists open existing one. 
-        console.log('[Service Worker ] cache opened:', staticCache);
+export function onInstall(event) {
+  console.log("[SW] Install started");
 
-        // 2 fetch and store all aplication shell resources.
-        await cache.addAll(appShellFiles); // browser fetches ecah resource and stores the corresponding responses.
-        console.log("[ServiceWorker] application shell cached");
+  // waitUntil keeps the worker alive until the promise settles. If it rejects,
+  // the install FAILS and the previous worker (if any) keeps running.
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(staticCache); // creates it if missing
+
+      // Resolve against the worker's own URL so paths are absolute and explicit,
+      // and bypass the browser HTTP cache (`cache: "reload"`) so a new version
+      // never precaches a stale copy from the HTTP cache.
+      const requests = appShellFiles.map(
+        (path) => new Request(new URL(path, self.location.href), { cache: "reload" })
+      );
+
+      // addAll is atomic: one failed download rejects the whole install.
+      await cache.addAll(requests);
+      console.log("[SW] App shell cached in", staticCache);
     })()
-);
+  );
 }
 // GET ./index.html -> Receive HTTP res  -> store req + res in cache storage.
 // event.waitUntil() is still alive until the entire async operation settles; if one resource fails to download addAll() rejects. installation fails
 
+export function onActivate(event) {
+  console.log("[SW] Activate started");
 
-// why we need activate lifecycle
-// i initially have (dynamic-sw-lab-v1)  -->> later i release another version (dynamic-sw-lab-v2);
-// if i dont clean up old caches my browser may accumulate outdated application.
-// we need cleanup mechanism
-export function onActivate(event){
-    console.log("Service Worker Activation event start..");
+  event.waitUntil(
+    (async () => {
+      const currentCaches = new Set([staticCache, runTimeCache, runTimeMetaDataCache]);
 
-    event.waitUntil((async () => {
-        const currentCaches = new Set([staticCache, runTimeCache, runTimeMetaDataCache]);
-        
-        // get every cache name.
-        const cacheNames = await caches.keys();
+      const cacheNames = await caches.keys();
 
-        // 2 identify outdated cache belonging to our app
-        const outdatedCaches = cacheName.filter(cacheName => {
-            return (
-                cacheName.startsWith(cachePrefix) && !currentCaches.has(cacheName)
-            );
-        });
+      // Delete only OUR old caches (prefix match) - never another app's caches
+      // on the same origin.
+      const outdatedCaches = cacheNames.filter(
+        (name) => name.startsWith(cachePrefix) && !currentCaches.has(name)
+      );
 
-        // 3 delete outdated caches.
-        await Promise.all(  // suppose i have (dynamic-sw-lab-v0)(dynamic-sw-lab-old)(dynamic-sw-lab-test) each caches.delete() return a promise
-            outdatedCaches.map(cacheName => {   // we delete them concurrently and wait until all deletion complete.
-                console.log("[service worker] Removing:", cacheName);
-                return caches.delete(cacheName);
-            })
-        )
-        console.log("Service Worker activation completed");
+      await Promise.all(
+        outdatedCaches.map((name) => {
+          console.log("[SW] Removing outdated cache:", name);
+          return caches.delete(name);
+        })
+      );
+
+      // Take control of already-open pages immediately. Without this, the page
+      // that registered the worker stays uncontrolled until the next reload.
+      // (Trade-off: old pages now talk to the new worker - safe here because
+      // the caches were just versioned/cleaned above.)
+      await self.clients.claim();
+
+      console.log("[SW] Activation completed");
     })()
-)
+  );
 }
 
 // Important: Our onActivate() does not call clients.claim() yet. That is a separate lifecycle decision, and we'll cover it when we study service worker updates and client control.

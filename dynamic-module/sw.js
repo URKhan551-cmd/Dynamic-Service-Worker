@@ -7,7 +7,10 @@ import {handleFetch } from "./sw/router.js";
 
 // here self refers to global worker context not window context
 // self does has browser apis  caches/fetch()/clients/self/URL
-self.addEventListener("install", onInstall);
+
+// self.addEventListener("install", fn());
+// self.addEventListener("install", onInstall);
+
 
 
 // browser dispatch an install event
@@ -15,7 +18,9 @@ self.addEventListener("install", onInstall);
 // prepare initial app assets.
 // perform installation related synchrounously operat
 
-self.addEventListener("activate", onActivate);
+
+// self.addEventListener("activate", fn());
+
 // after successful instalation, browser determine
 // when the new worker can activate.
 // removes obsolte caches
@@ -23,4 +28,11 @@ self.addEventListener("activate", onActivate);
 // prepare new worker version
 
 
-self.addEventListener("fetch", handleFetch); 
+// / install  : precache the app shell
+self.addEventListener("install", onInstall);
+
+// activate : remove outdated caches, claim open pages
+self.addEventListener("activate", onActivate);
+
+// fetch    : route every request from controlled pages to a strategy
+self.addEventListener("fetch", handleFetch);

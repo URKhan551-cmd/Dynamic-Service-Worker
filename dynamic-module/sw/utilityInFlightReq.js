@@ -1,144 +1,76 @@
-// // // Concurrent request deduplication (Single-Flight)
-// // // In the previous phase, we introduced a promise queue to protect cache mutations from interleaving. Now we're solving a different problem.
-
-// // // The queue protects the cache from conflicting operations, but it doesn't prevent duplicate network requests.
-
-// // // Imagine 10 components request the same image at almost the same time. All 10 requests see a cache miss and all 10 start their own network fetch.
-
-// // // We want them to share one request instead.
-
-// // // This pattern is called Single-Flight (also known as in-flight request deduplication)
-
-// // // when 10 request arrives simultaneously
-// // 10 requests → 10 network fetches
-
-// // All of them can perform the same sequence:
-// // Request 1 → Cache miss → fetch()
-// // Request 2 → Cache miss → fetch()
-// // Request 3 → Cache miss → fetch()
-// // ...
-// // Request 10 → Cache miss → fetch()
-
-// // Even though the first request is already fetching the resource, the other requests don't know about it.
-
-// // This is called a cache stampede (or thundering herd) when many requests simultaneously attempt to retrieve the same missing or expired resource.
-
-// // Consequences include:
-// // - Unnecessary network traffic.
-// // - Higher server load.
-// // - Duplicate processing.
-// // - Increased bandwidth usage.
-// // - Potential rate limiting.
-// // - Multiple simultaneous cache writes for the same URL.
-// // A cache alone cannot prevent this because the response isn't cached until the network operation completes.
-
-// We already have two types of state in our system:
-// State	Where it exists	Meaning
-// Cached state	Cache Storage	A response has already been stored
-// In-flight state	Memory	A request is currently being processed
-
-
-// These are fundamentally different.
-
-// A cached response is persistent browser storage. An in-flight request is temporary coordination state.
-
-// The lifecycle of one resource
-
-// Cache miss
-
-// profile.webp doesn't exist
-
-// In-flight
-
-// profile.webp is being fetched
-
-// Cached
-
-// profile.webp response is stored
-
-// During the in-flight stage, new requests should join the existing work instead of starting another network request.
-
-// This means we need somewhere to store promises that have not yet settled.
-
-// MAP  why map we need a relationship between a resource identity and its active promise.
-// Resource key             In-flight promise
-// ------------------------------------------------
-// /images/profile.webp  →  Promise<Response>
-// /images/logo.svg      →  Promise<Response>
-// /styles/main.css     →  Promise<Response>
-
-// When a new request arrives, we check this map.
-// - If a promise already exists, join it.
-// - If not, create a new promise and register it.
-// - When the operation finishes, remove it from the map.
-// This map is not a cache. It only tracks work currently in progress.
+// ============================================================================
+// utilityInFlightReq.js - request de-duplication ("Single-Flight").
+//
+// Problem (cache stampede / thundering herd): ten parts of the page ask for the
+// same uncached image at once. All ten see a cache miss, so all ten hit the
+// network, and all ten write the cache. The cache can't help yet - nothing has
+// been stored until the first fetch finishes.
+//
+// Solution: keep an in-memory Map<key, Promise<Response>> of work that is
+// currently running. A second caller for the same key joins the existing
+// promise instead of starting its own fetch.
+//
+// This Map is NOT a cache. It holds promises that haven't settled yet and an
+// entry is removed as soon as its promise settles.
+// ============================================================================
 
 const inflightRequests = new Map();
 
-function createRequestKey(reuest){
+function createRequestKey(request) {
+  // Method + URL. (Request headers such as Accept are deliberately ignored.)
   return `${request.method}:${request.url}`;
 }
 
-export async function fetchDeduplicated(request, fetcher = (req) => fetch(req)){
-  if(request.method !== "GET"){
+/**
+ * Fetch `request`, sharing one network call between concurrent identical GETs.
+ *
+ * @param {Request}  request
+ * @param {(req: Request) => Promise<Response>} [fetcher] custom network function
+ *        (e.g. one that adds a timeout). Defaults to plain fetch().
+ * @returns {Promise<Response>} a response with its OWN readable body.
+ */
+export async function fetchDeduplicated(request, fetcher = (req) => fetch(req)) {
+  // Only idempotent GETs may be shared. Never merge POST/PUT/DELETE.
+  if (request.method !== "GET") {
     return fetcher(request);
   }
 
-  const key = createRequestKey(request)
+  const key = createRequestKey(request);
 
-  // A request from the same resource is already running
-  const existingRequest = inflightRequest.get(key);
-  if(existingRequest){
+  const existing = inflightRequests.get(key);
+  if (existing) {
     console.log("[Single Flight] Joining:", request.url);
-    const response = await existingRequest;
-
-    //each caller  needs its own response body.
-    return response.clone();
+    const shared = await existing;
+    // A body stream can be consumed once, so every caller needs its own clone.
+    return shared.clone();
   }
 
-  console.log("[Single flight] Starting:", request.url);
+  console.log("[Single Flight] Starting:", request.url);
 
-  // Start exactly one fetch for this key.
+  // Start exactly one fetch for this key and publish it BEFORE awaiting, so
+  // callers arriving during the await can find it.
   const requestPromise = fetcher(request);
   inflightRequests.set(key, requestPromise);
-  try{
-    const response = await requestPromise;
-    // the orignal response remains available for cloning
-    return response.clone();
+
+  try {
+    const shared = await requestPromise;
+    // The shared response is never read directly; it only acts as a source
+    // for clones, so its body is always still available to clone.
+    return shared.clone();
   } finally {
-    // Remove only if the map still points to this exact promise
-    if(inflightRequests.get(key) === requestPromise){
+    // Delete only if the map still points at THIS promise (defensive: a newer
+    // flight for the same key must not be removed by an older one).
+    if (inflightRequests.get(key) === requestPromise) {
       inflightRequests.delete(key);
     }
   }
-};
+}
 
-// Why does the map store a Promise instead of a Response?
-// Because the response doesn't exist yet.
+// Behaviour on failure: if the shared fetch rejects (offline/timeout), every
+// joined caller rejects with the same error, and the key is cleaned up so the
+// next request can try again.
 
-// At the moment we initiate the network operation, we only have a promise representing future work.
-// const requestPromise = fetch(request);
-
-// Conceptually, the map temporarily holds this:
-
-// inflightRequests.set(
-//   '/images/profile.webp',
-//   Promise<Response>
-// );
-
-// When another request arrives, it retrieves that same promise and waits for its completion.
-// Why do we clone the response?
-// This is a critical detail.
-
-// A Response has a body stream. A stream generally cannot be consumed multiple times once it has been read.
-
-// Imagine ten callers receive the exact same Response object:
-// const response = await sharedPromise;
-
-// If one caller reads its body, another caller could encounter an already-consumed body.
-
-// Instead, each caller receives a separate clone:
-// return response.clone();
-
-// The response stored in the in-flight map remains the shared source response. Each waiting caller gets a usable clone.
-
+// Test helper: how many flights are currently running (should be 0 when idle).
+export function inflightCount() {
+  return inflightRequests.size;
+}

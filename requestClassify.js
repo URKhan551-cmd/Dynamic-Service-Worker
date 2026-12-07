@@ -34,3 +34,6 @@ function isStaticAssets(request){
 function isDocumentRequest(request){
     return request.destination === "document";
 }
+
+
+

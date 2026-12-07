@@ -1,0 +1,112 @@
+Q:: Cached response exists vs. cached response is fresh
+
+A:: You understand the distinction.
+- Exists: The response is physically stored in Cache Storage.
+- Fresh: The response is still within its permitted freshness lifetime and can be reused without revalidation under the applicable HTTP caching rules.
+For example:
+Cache-Control: public, max-age=600
+
+
+If stored at 10:00, the response can generally be reused as fresh for ten minutes, subject to HTTP age calculations.
+At 10:15, the response may still exist in Cache Storage, but it is stale.
+Important: Stale does not mean unusable. It means we need to validate it before reuse unless a specific policy permits stale reuse.
+
+
+Q:: ETag ?
+A:: ETag
+Needs refinement
+You said:
+ETag gave us conformity that the response has been there so no need to get it again from server.
+
+An ETag is actually a representation validator, not proof that a response exists.
+
+Suppose the server initially returns:
+HTTP/1.1 200 OK
+ETag: "profile-v1"
+
+We store the response and its ETag.
+
+Later, we send:
+If-None-Match: "profile-v1"
+
+The server compares this validator with its current representation.
+- Same validator: it can return 304 Not Modified.
+- Different validator: it returns 200 OK with the updated representation.
+The important distinction:
+We still contact the server. We avoid downloading the unchanged response body.
+ETag is an identifier for a representation version, not an expiration timestamp.
+
+Q:: Why not replace the image with 304 response ?
+A::  The original image body is already stored. The server has confirmed that it remains valid.
+
+A 304 response does not contain the replacement image body.
+
+We retain the existing body and update the relevant response metadata.
+
+Think of it this way:
+Stored response:
+  image bytes + ETag "profile-v1"
+
+Server response:
+  304 Not Modified
+
+Final result:
+  original image bytes + updated applicable headers
+This is why 304 handling requires special logic in our cache manager.
+
+
+Q:: no-cache vs no-store ?
+A::  You understood no-cache.
+
+Let's make the difference precise:
+Directive	Can store?	Can reuse without validation?
+no-cache	Yes	No
+no-store	No	No stored response to reuse
+
+Examples:
+Cache-Control: no-cache
+
+
+The response can be stored, but it must be validated before reuse.
+Cache-Control: no-store
+
+
+The response should not be stored in the cache.
+
+For our custom Service Worker cache, we should explicitly enforce these policies rather than assuming Cache Storage will do it automatically.
+
+
+Q::  Does cache storage automatically  validate ETag ? 
+A::  However, the question was whether returning a response directly from Cache Storage triggers that validation.
+
+The answer is no.
+
+For example:
+const cachedResponse = await cache.match(request);
+
+return cachedResponse;
+This returns the stored response directly.
+
+No HTTP request is necessarily sent. Therefore, the server has no opportunity to check the ETag.
+
+Our Service Worker must explicitly initiate revalidation when required.
+
+This is a major architectural responsibility.
+
+
+Storage
+Is the response physically available?
+Cache Storage
+
+
+Freshness
+Can we reuse it without contacting the server?
+Cache-Control / HTTP age
+
+
+Validation
+Has the server confirmed that the stored representation remains current?
+ETag / Last-Modified
+
+These are three different responsibilities. Keeping them separate will make our architecture much easier to maintain.
+
