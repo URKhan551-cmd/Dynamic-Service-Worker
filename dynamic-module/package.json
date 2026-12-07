@@ -1,10 +1,14 @@
-
 {
-    "name": "dynamic-service-worker",
-    "version": "1.0.0",
-    "private": true,
-    "type": "module",
-    "scripts": {
-        "start": "node server.js"
-    }
+  "name": "dynamic-service-worker",
+  "version": "1.1.0",
+  "description": "A modular service worker lab: Cache-First, Network-First, Network-Only, Cache-Only, offline fallback, managed runtime cache and request de-duplication.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
 }

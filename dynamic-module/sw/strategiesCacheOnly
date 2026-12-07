@@ -1,0 +1,36 @@
+// ============================================================================
+// Cache-Only:  static cache -> respond   (the network is never contacted)
+//
+// For resources deliberately precached at install time, e.g. /offline.html.
+//
+//   cache.match() resolves to a Response on a hit and to `undefined` on a miss.
+//   The browser needs a real Response, so a miss is turned into an explicit
+//   504 instead of returning undefined.
+//
+// No clone needed: we hand the stored Response to ONE consumer (the browser).
+// Cache-First / Network-First need clones because the body also goes to the cache.
+// ============================================================================
+
+import { staticCache } from "./config.js";
+
+export async function cacheOnly(request) {
+  if (request.method !== "GET") {
+    return new Response("Cache only supports GET requests.", { status: 405 });
+  }
+
+  const cache = await caches.open(staticCache);
+  const cachedResponse = await cache.match(request); // await! otherwise it's a Promise (always truthy)
+
+  if (cachedResponse) {
+    console.log("[Cache Only] Cache hit:", request.url);
+    return cachedResponse;
+  }
+
+  console.warn("[Cache Only] Cache miss:", request.url);
+
+  return new Response("This resource is not available offline.", {
+    status: 504,
+    statusText: "Offline Cache Miss",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
